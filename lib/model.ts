@@ -1,18 +1,21 @@
-// Peer-ratio token radar model (Node 22, standard library only).
+// Power-law token radar model (Node 22, standard library only).
 //
-// Idea: a protocol with no token is worth, at launch, about what its tokened peers are worth per dollar of TVL.
-// The snapshot holds 129 protocols that already trade, so for each DefiLlama category we measure the median
-// market cap per dollar of TVL ("peer ratio") and apply it to each pre-token protocol's own TVL.
+// A protocol with no token will be priced, at launch, like the protocols that already trade. The snapshot holds
+// every tokened protocol's market cap and TVL, so the model learns that relation from them and applies it to the
+// pre-token ones. It was checked against the tokened protocols themselves, one at a time left out (leave-one-out),
+// and what that check found shapes the model:
 //
-//   peer       = median(mcap / tvl) of tokened protocols in the category, shrunk toward the global median:
-//                peer = (n x categoryMedian + K x globalMedian) / (n + K)
-//   momentum   = clamp(1 + change_7d / 100 x MOMENTUM_WEIGHT, 0.6, 1.5)
-//   maturity   = 0.7 + 0.3 x min(age_days, 730) / 730       (age unknown: 0.85)
-//   reach      = 1 + 0.04 x (chains - 1), capped at 1.2
-//   implied    = max(1, round(tvl x peer x momentum x maturity x reach x LAUNCH_DISCOUNT))
+//   - Market cap grows slower than TVL: the fitted elasticity is about 0.5, so doubling TVL adds about 40% of value,
+//     not 100%. A flat "market cap per dollar of TVL" ratio overprices the biggest protocols by a wide margin.
+//   - Age, chain count and 7-day change did not lower the leave-one-out error, so they are not in the value.
+//   - A category premium (shrunk toward zero) is kept only if it lowers the leave-one-out error; the dashboard shows
+//     which variant won and by how much.
 //
-// No protocol name is special-cased: one function scores every row. The board holds the whole watchlist
-// (the floor) plus the best of the remaining pre-token protocols below it.
+//   ln(implied) = a + b x ln(tvl / 1e8) + premium(category)
+//   premium     = sum(residuals of the category's tokened peers) / (n + SHRINK_K)
+//
+// Each row carries an 80% range taken from the leave-one-out errors (their 10th and 90th percentiles), so the
+// dashboard says how sure the number is. No protocol name is special-cased: one function scores every row.
 
 export interface Protocol {
   slug: string;
@@ -36,11 +39,9 @@ export interface Snapshot {
 }
 
 export const MODEL = {
-  shrink_k: 6,
-  momentum_weight: 0.5,
-  launch_discount: 0.8,
+  shrink_k: 8,
   extra_rows: 170, // at most this many below-floor rows besides the watchlist: the early names the radar exists to find
-  min_peers_for_category: 4,
+  tvl_scale: 1e8,
 };
 
 /** Categories whose product is a wrapper of something else: they carry no airdrop of their own. */
@@ -57,11 +58,12 @@ export interface Row {
   chains: string[];
   tvl_usd: number;
   change_7d: number | null;
-  peer_ratio: number;
+  low_usd: number;
+  high_usd: number;
+  premium: number;
   peers: number;
   watchlist: boolean;
   age_days: number | null;
-  momentum: number;
 }
 
 export function parseSnapshot(text: string): Snapshot {
@@ -71,12 +73,9 @@ export function parseSnapshot(text: string): Snapshot {
 }
 
 const isPreToken = (p: Protocol): boolean => p.gecko_id === null && p.symbol === null && p.mcap_usd === null;
-
-function median(values: number[]): number {
-  const v = [...values].sort((a, b) => a - b);
-  const mid = v.length >> 1;
-  return v.length % 2 ? v[mid]! : (v[mid - 1]! + v[mid]!) / 2;
-}
+const isTokened = (p: Protocol): boolean => (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0;
+const xOf = (p: Protocol): number => Math.log(p.tvl_usd / MODEL.tvl_scale);
+const yOf = (p: Protocol): number => Math.log(p.mcap_usd as number);
 
 function ageDays(p: Protocol, asOf: string): number | null {
   if (p.listed_at === null) return null;
@@ -84,10 +83,132 @@ function ageDays(p: Protocol, asOf: string): number | null {
   return Number.isFinite(days) ? Math.max(0, Math.round(days)) : null;
 }
 
-const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+/** Least squares line y = a + b x. */
+function fitLine(points: Protocol[]): { a: number; b: number } {
+  const n = points.length;
+  const mx = points.reduce((s, p) => s + xOf(p), 0) / n;
+  const my = points.reduce((s, p) => s + yOf(p), 0) / n;
+  let sxx = 0;
+  let sxy = 0;
+  for (const p of points) {
+    sxx += (xOf(p) - mx) ** 2;
+    sxy += (xOf(p) - mx) * (yOf(p) - my);
+  }
+  const b = sxx > 0 ? sxy / sxx : 0;
+  return { a: my - b * mx, b };
+}
 
-/** Steps are written per category from the protocol's own chains and category: concrete, ordered, checkable. */
-export function farmSteps(p: Protocol, row: { peer: number; implied: number }): string[] {
+interface Fit {
+  a: number;
+  b: number;
+  premium: Map<string, { value: number; n: number }>;
+}
+
+function fit(points: Protocol[], withCategory: boolean): Fit {
+  const { a, b } = fitLine(points);
+  const sums = new Map<string, { sum: number; n: number }>();
+  if (withCategory) {
+    for (const p of points) {
+      const key = p.category ?? 'Other';
+      const cur = sums.get(key) ?? { sum: 0, n: 0 };
+      cur.sum += yOf(p) - (a + b * xOf(p));
+      cur.n += 1;
+      sums.set(key, cur);
+    }
+  }
+  const premium = new Map<string, { value: number; n: number }>();
+  for (const [key, s] of sums) premium.set(key, { value: s.sum / (s.n + MODEL.shrink_k), n: s.n });
+  return { a, b, premium };
+}
+
+function predictLog(f: Fit, p: Protocol): number {
+  return f.a + f.b * xOf(p) + (f.premium.get(p.category ?? 'Other')?.value ?? 0);
+}
+
+const quantile = (sorted: number[], q: number): number => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(q * (sorted.length - 1) + 0.5)))]!;
+
+function ranks(values: number[]): number[] {
+  const order = values.map((v, i) => [v, i] as const).sort((x, y) => x[0] - y[0]);
+  const r = new Array<number>(values.length).fill(0);
+  order.forEach(([, i], k) => {
+    r[i] = k;
+  });
+  return r;
+}
+
+function spearman(a: number[], b: number[]): number {
+  const ra = ranks(a);
+  const rb = ranks(b);
+  const n = a.length;
+  const mean = (n - 1) / 2;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i += 1) {
+    num += (ra[i]! - mean) * (rb[i]! - mean);
+    den += (ra[i]! - mean) ** 2;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+export interface Backtest {
+  variant: 'tvl-only' | 'tvl+category';
+  n: number;
+  median_abs_log_error: number;
+  median_factor: number;
+  within_3x: number;
+  spearman: number;
+  q10: number;
+  q90: number;
+  tvl_only_median_abs_log_error: number;
+  category_median_abs_log_error: number;
+  elasticity: number;
+  points: Array<{ name: string; category: string; predicted: number; actual: number }>;
+}
+
+function leaveOneOut(tokened: Protocol[], withCategory: boolean): { errs: number[]; preds: number[] } {
+  const errs: number[] = [];
+  const preds: number[] = [];
+  tokened.forEach((p, i) => {
+    const rest = tokened.filter((_, j) => j !== i);
+    const lp = predictLog(fit(rest, withCategory), p);
+    preds.push(Math.exp(lp));
+    errs.push(yOf(p) - lp); // positive: the model undershot
+  });
+  return { errs, preds };
+}
+
+const medianAbs = (errs: number[]): number => quantile(errs.map(Math.abs).sort((x, y) => x - y), 0.5);
+
+export function backtest(tokened: Protocol[]): { bt: Backtest; useCategory: boolean } {
+  const plain = leaveOneOut(tokened, false);
+  const cat = leaveOneOut(tokened, true);
+  const plainErr = medianAbs(plain.errs);
+  const catErr = medianAbs(cat.errs);
+  const useCategory = catErr < plainErr;
+  const chosen = useCategory ? cat : plain;
+  const sorted = [...chosen.errs].sort((x, y) => x - y);
+  const actual = tokened.map((p) => p.mcap_usd as number);
+  const bt: Backtest = {
+    variant: useCategory ? 'tvl+category' : 'tvl-only',
+    n: tokened.length,
+    median_abs_log_error: round3(medianAbs(chosen.errs)),
+    median_factor: round3(Math.exp(medianAbs(chosen.errs))),
+    within_3x: round3(chosen.errs.filter((e) => Math.abs(e) <= Math.log(3)).length / chosen.errs.length),
+    spearman: round3(spearman(chosen.preds, actual)),
+    q10: quantile(sorted, 0.1),
+    q90: quantile(sorted, 0.9),
+    tvl_only_median_abs_log_error: round3(plainErr),
+    category_median_abs_log_error: round3(catErr),
+    elasticity: round3(fitLine(tokened).b),
+    points: tokened.map((p, i) => ({ name: p.name, category: p.category ?? 'Other', predicted: Math.round(chosen.preds[i]!), actual: p.mcap_usd as number })),
+  };
+  return { bt, useCategory };
+}
+
+const round3 = (x: number): number => Math.round(x * 1000) / 1000;
+
+/** Steps are written from the protocol's own chains and category: concrete, ordered, checkable. */
+export function farmSteps(p: Protocol, row: { implied: number; low: number; high: number }): string[] {
   const chain = p.chains[0] ?? 'its main chain';
   const more = p.chains.length > 1 ? ` Repeat on ${p.chains.slice(1, 3).join(' and ')} to count as a multi-chain user.` : '';
   const cat = p.category ?? 'DeFi';
@@ -115,18 +236,17 @@ export function farmSteps(p: Protocol, row: { peer: number; implied: number }): 
       `Complete any required identity step the protocol asks for and subscribe to its tokenised product with a small amount on ${chain}.`,
       `Hold through at least one yield payout and redeem a small part once, so both ends of the flow are used.`,
     ],
-    Derivatives: [
-      `Trade a small position on ${chain} a few times a month with limit orders, and keep some margin deposited between trades.`,
-    ],
+    Derivatives: [`Trade a small position on ${chain} a few times a month with limit orders, and keep some margin deposited between trades.`],
   };
   const generic = [
     `Use ${p.name}'s main product on ${chain} every week, with several different actions rather than one repeated action.`,
     `Hold a balance in the protocol across month ends; many snapshots are taken at fixed dates and reward balance over time.`,
   ];
+  const m = (x: number): string => (x >= 1e9 ? `$${(x / 1e9).toFixed(1)}B` : `$${Math.max(1, Math.round(x / 1e6))}M`);
   const steps = [
     ...common,
     ...(byCategory[cat] ?? generic),
-    `Track the implied range: the peer ratio for ${cat} puts this launch near $${Math.round(row.implied / 1e6)}M, so a typical share is worth the gas only if you act with small, repeatable steps.${more}`,
+    `Size it honestly: the model puts this launch near ${m(row.implied)}, with an 80% range of ${m(row.low)} to ${m(row.high)}. Spend only as much gas and time as a small share of that could repay.${more}`,
     `Keep a short log of dates, amounts and transaction links, and re-check ${p.name}'s official channels weekly for a token announcement or claim page; never sign a claim from an unofficial link.`,
   ];
   return steps.map((s) => (s.length > 590 ? `${s.slice(0, 587)}...` : s)).slice(0, 8);
@@ -136,53 +256,43 @@ export interface Radar {
   as_of: string;
   source: string;
   floor_usd: number;
-  model: typeof MODEL & { global_ratio: number };
-  peers: Array<{ category: string; n: number; median_ratio: number; used_ratio: number }>;
+  model: typeof MODEL & { a: number; b: number };
+  backtest: Backtest;
   rows: Row[];
 }
 
 export function buildRadar(snapshot: Snapshot): Radar {
-  const tokened = snapshot.protocols.filter((p) => !isPreToken(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0);
-  const globalRatio = median(tokened.map((p) => (p.mcap_usd as number) / p.tvl_usd));
-  const byCat = new Map<string, number[]>();
-  for (const p of tokened) {
-    const key = p.category ?? 'Other';
-    byCat.set(key, [...(byCat.get(key) ?? []), (p.mcap_usd as number) / p.tvl_usd]);
-  }
-  const ratioOf = (category: string | null): { used: number; n: number; med: number } => {
-    const list = byCat.get(category ?? 'Other') ?? [];
-    if (list.length < MODEL.min_peers_for_category) return { used: globalRatio, n: list.length, med: list.length ? median(list) : globalRatio };
-    const med = median(list);
-    return { used: (list.length * med + MODEL.shrink_k * globalRatio) / (list.length + MODEL.shrink_k), n: list.length, med };
-  };
-
+  const tokened = snapshot.protocols.filter(isTokened);
+  const { bt, useCategory } = backtest(tokened);
+  const f = fit(tokened, useCategory);
+  const lo = Math.exp(bt.q10);
+  const hi = Math.exp(bt.q90);
   const watch = new Set(snapshot.watchlist);
   const scored: Row[] = [];
   for (const p of snapshot.protocols) {
     if (!isPreToken(p)) continue;
     const onWatchlist = watch.has(p.slug);
     if (!onWatchlist && ((p.category !== null && WRAPPER.has(p.category)) || WRAPPER_NAME.test(p.name))) continue;
-    const peer = ratioOf(p.category);
-    const age = ageDays(p, snapshot.as_of);
-    const momentum = clamp(1 + ((p.change_7d ?? 0) / 100) * MODEL.momentum_weight, 0.6, 1.5);
-    const maturity = age === null ? 0.85 : 0.7 + (0.3 * Math.min(age, 730)) / 730;
-    const reach = Math.min(1.2, 1 + 0.04 * (p.chains.length - 1));
-    const implied = Math.max(1, Math.round(p.tvl_usd * peer.used * momentum * maturity * reach * MODEL.launch_discount));
+    const implied = Math.max(1, Math.round(Math.exp(predictLog(f, p))));
+    const low = Math.max(1, Math.round(implied * lo));
+    const high = Math.max(implied, Math.round(implied * hi));
+    const prem = f.premium.get(p.category ?? 'Other');
     scored.push({
       slug: p.slug,
       name: p.name,
       rank: 0,
       implied_value_usd: implied,
-      farm_steps: farmSteps(p, { peer: peer.used, implied }),
+      farm_steps: farmSteps(p, { implied, low, high }),
       category: p.category ?? 'Other',
       chains: p.chains,
       tvl_usd: p.tvl_usd,
       change_7d: p.change_7d,
-      peer_ratio: Math.round(peer.used * 1000) / 1000,
-      peers: peer.n,
+      low_usd: low,
+      high_usd: high,
+      premium: round3(Math.exp(prem?.value ?? 0)),
+      peers: prem?.n ?? 0,
       watchlist: onWatchlist,
-      age_days: age,
-      momentum: Math.round(momentum * 1000) / 1000,
+      age_days: ageDays(p, snapshot.as_of),
     });
   }
   scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
@@ -192,16 +302,12 @@ export function buildRadar(snapshot: Snapshot): Radar {
   rows.forEach((r, i) => {
     r.rank = i + 1;
   });
-  const cats = [...byCat.entries()].map(([category, list]) => {
-    const r = ratioOf(category);
-    return { category, n: list.length, median_ratio: Math.round(median(list) * 1000) / 1000, used_ratio: Math.round(r.used * 1000) / 1000 };
-  });
   return {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model: { ...MODEL, global_ratio: Math.round(globalRatio * 1000) / 1000 },
-    peers: cats.sort((a, b) => b.n - a.n),
+    model: { ...MODEL, a: round3(f.a), b: round3(f.b) },
+    backtest: bt,
     rows,
   };
 }
