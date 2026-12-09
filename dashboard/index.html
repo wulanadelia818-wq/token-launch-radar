@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Launch Radar: protocols with no token yet</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Launch Radar</h1>
+    <p class="sub">Protocols with no token yet, ranked by what their launch would be worth, with the steps to farm each one.</p>
+  </div>
+  <p class="asof" id="asof"></p>
+</header>
+
+<section class="cards" id="cards" aria-label="Summary"></section>
+
+<section class="how">
+  <h2>How the implied value is built</h2>
+  <p>Tokened protocols in the same category show what the market pays per dollar of TVL. Each pre-token protocol gets that peer ratio times its own TVL, adjusted for 7-day momentum, age and chain reach, then a launch discount.</p>
+  <p class="formula" id="formula"></p>
+</section>
+
+<section class="controls" aria-label="Filters">
+  <input id="q" type="search" placeholder="Search protocol" aria-label="Search protocol">
+  <select id="cat" aria-label="Category"></select>
+  <select id="chain" aria-label="Chain"></select>
+  <label><input id="wl" type="checkbox"> Watchlist only</label>
+  <span class="count" id="count"></span>
+</section>
+
+<main class="layout">
+  <div class="tablewrap">
+    <table id="board">
+      <thead>
+        <tr>
+          <th data-key="rank">#</th>
+          <th data-key="name">Protocol</th>
+          <th data-key="category">Category</th>
+          <th data-key="tvl_usd" class="num">TVL</th>
+          <th data-key="change_7d" class="num">7d</th>
+          <th data-key="implied_value_usd" class="num">Implied value</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <aside class="detail" id="detail" aria-live="polite"></aside>
+</main>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
