@@ -3,60 +3,78 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Launch Radar: protocols with no token yet</title>
+<title>Launch Radar: which protocols will launch a token, and what it may be worth</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="top">
-  <div>
-    <h1>Launch Radar</h1>
-    <p class="sub">Protocols with no token yet, ranked by what their launch would be worth, with the steps to farm each one.</p>
-  </div>
-  <p class="asof" id="asof"></p>
+<a class="skip" href="#board">Skip to the ranking</a>
+
+<header class="masthead">
+  <p class="kicker">Launch Radar <span id="asof"></span></p>
+  <h1>Which DeFi protocols have no token yet, and what a launch could be worth</h1>
+  <p class="lede" id="lede"></p>
 </header>
 
-<section class="cards" id="cards" aria-label="Summary"></section>
-
-<section class="evidence">
-  <div class="how">
-    <h2>How the implied value is built, and how far to trust it</h2>
-    <p id="method"></p>
-    <p class="formula" id="formula"></p>
-    <ul id="findings"></ul>
+<section class="brief" aria-label="Read this first">
+  <div>
+    <h2>What this is</h2>
+    <p id="b-what"></p>
   </div>
-  <figure class="chart">
-    <figcaption>Leave-one-out check on tokened protocols: model value (x) against real market cap (y), log scales. The dashed line is a perfect call.</figcaption>
-    <svg id="scatter" viewBox="0 0 560 230" role="img" aria-label="Predicted against actual market cap"></svg>
-  </figure>
+  <div>
+    <h2>How far to trust it</h2>
+    <p id="b-trust"></p>
+  </div>
+  <div>
+    <h2>What to do with it</h2>
+    <p id="b-do"></p>
+  </div>
 </section>
 
 <section class="controls" aria-label="Filters">
-  <input id="q" type="search" placeholder="Search protocol" aria-label="Search protocol">
-  <select id="cat" aria-label="Category"></select>
-  <select id="chain" aria-label="Chain"></select>
-  <label><input id="wl" type="checkbox"> Watchlist only</label>
-  <span class="count" id="count"></span>
+  <label class="field"><span>Find</span><input id="q" type="search" placeholder="Protocol name"></label>
+  <label class="field"><span>Category</span><select id="cat"></select></label>
+  <label class="field"><span>Chain</span><select id="chain"></select></label>
+  <label class="check"><input id="wl" type="checkbox"><span>Watchlist only</span></label>
+  <p class="count" id="count" role="status"></p>
 </section>
 
-<main class="layout">
-  <div class="tablewrap">
-    <table id="board">
+<main class="workspace">
+  <section class="board" id="board" aria-label="Ranking">
+    <div class="legend" aria-hidden="true">
+      <span><i class="sw band"></i>80% range</span>
+      <span><i class="sw dot"></i>implied value</span>
+      <span class="axis" id="axis"></span>
+    </div>
+    <table>
       <thead>
         <tr>
-          <th data-key="rank">#</th>
-          <th data-key="name">Protocol</th>
-          <th data-key="category">Category</th>
-          <th data-key="tvl_usd" class="num">TVL</th>
-          <th data-key="change_7d" class="num">7d</th>
-          <th data-key="implied_value_usd" class="num">Implied value</th>
-          <th data-key="low_usd" class="num">80% range</th>
+          <th scope="col" data-key="rank" class="r">#</th>
+          <th scope="col" data-key="name">Protocol</th>
+          <th scope="col" data-key="tvl_usd" class="r">TVL</th>
+          <th scope="col" data-key="implied_value_usd" class="r">Implied</th>
+          <th scope="col" data-key="low_usd" class="span">Where it could land</th>
         </tr>
       </thead>
       <tbody id="rows"></tbody>
     </table>
-  </div>
-  <aside class="detail" id="detail" aria-live="polite"></aside>
+  </section>
+
+  <aside class="dossier" id="detail" aria-live="polite"></aside>
 </main>
+
+<section class="evidence" aria-labelledby="ev-title">
+  <h2 id="ev-title">The evidence behind the number</h2>
+  <div class="ev-grid">
+    <div>
+      <p class="formula" id="formula"></p>
+      <ol class="findings" id="findings"></ol>
+    </div>
+    <figure>
+      <svg id="scatter" viewBox="0 0 560 300" role="img" aria-label="Model value against real market cap for protocols that already have a token"></svg>
+      <figcaption>Each dot is a protocol that already has a token, valued by the model with that protocol left out. On the dashed line the model is exactly right.</figcaption>
+    </figure>
+  </div>
+</section>
 
 <script src="../data.js"></script>
 <script src="app.js"></script>
